@@ -914,8 +914,14 @@ func BuildPod(ctx context.Context, podTemplateSpec corev1.PodTemplateSpec, rayNo
 	}
 
 	// Increase the open file descriptor limit of the `ray start` process and its child processes.
-	// If RAY_START_ULIMIT_OPEN_FILES is set, use its value; otherwise, fallback to 65536.
-	ulimitCmd := fmt.Sprintf("ulimit -n ${%s:-65536}", utils.RAY_START_ULIMIT_OPEN_FILES)
+	// RAY_START_ULIMIT_OPEN_FILES overrides the default of 1048576. The former 65536 default was
+	// too low for large clusters: GCS opens several sockets per node, exhausted it around ~1000
+	// nodes and failed its own health checks with "Too many open files", which clients observed as
+	// "Failed to connect to GCS ... within 5 seconds".
+	// `-S` raises only the soft limit, so a runtime that granted a higher hard limit (or
+	// `unlimited`) is never lowered. Requesting more than the hard limit makes `ulimit` fail, so
+	// fall back to the hard limit; raising the soft limit up to the hard limit is always allowed.
+	ulimitCmd := fmt.Sprintf("ulimit -Sn ${%s:-1048576} 2>/dev/null || ulimit -Sn $(ulimit -Hn)", utils.RAY_START_ULIMIT_OPEN_FILES)
 	// Generate the `ray start` command.
 	rayStartCmd := generateRayStartCommand(ctx, rayNodeType, rayStartParams, pod.Spec.Containers[utils.RayContainerIndex].Resources)
 
