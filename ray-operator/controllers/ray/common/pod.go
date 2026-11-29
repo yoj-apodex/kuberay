@@ -920,11 +920,12 @@ func BuildPod(ctx context.Context, podTemplateSpec corev1.PodTemplateSpec, rayNo
 	// "Failed to connect to GCS ... within 5 seconds". 1048576 is the hard limit most container
 	// runtimes grant (e.g. containerd base runtime spec); if a node allows less, `ulimit` fails
 	// and `ray start` continues with the inherited limit because the two are joined with ';'.
-	// Raise to 1048576, but never end up below what the runtime already granted: if the
-	// requested value exceeds the hard limit, `ulimit` fails as a whole and the soft limit
-	// stays inherited. Fall back to the hard limit in that case (raising soft to hard is
-	// always allowed).
-	ulimitCmd := fmt.Sprintf("ulimit -n ${%s:-1048576} 2>/dev/null || ulimit -n $(ulimit -Hn)", utils.RAY_START_ULIMIT_OPEN_FILES)
+	// Raise the soft limit to 1048576 without touching the hard limit (`-S`), so a runtime
+	// that granted more (or unlimited) is never lowered. If the requested value exceeds the
+	// hard limit the whole command fails, so fall back to the hard limit (raising soft to
+	// hard is always allowed). This keeps the result at least as high as the previous
+	// hardcoded 65536 whenever the runtime allows it.
+	ulimitCmd := fmt.Sprintf("ulimit -Sn ${%s:-1048576} 2>/dev/null || ulimit -Sn $(ulimit -Hn)", utils.RAY_START_ULIMIT_OPEN_FILES)
 	// Generate the `ray start` command.
 	rayStartCmd := generateRayStartCommand(ctx, rayNodeType, rayStartParams, pod.Spec.Containers[utils.RayContainerIndex].Resources)
 
