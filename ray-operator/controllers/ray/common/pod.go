@@ -914,8 +914,13 @@ func BuildPod(ctx context.Context, podTemplateSpec corev1.PodTemplateSpec, rayNo
 	}
 
 	// Increase the open file descriptor limit of the `ray start` process and its child processes.
-	// If RAY_START_ULIMIT_OPEN_FILES is set, use its value; otherwise, fallback to 65536.
-	ulimitCmd := fmt.Sprintf("ulimit -n ${%s:-65536}", utils.RAY_START_ULIMIT_OPEN_FILES)
+	// If RAY_START_ULIMIT_OPEN_FILES is set, use its value; otherwise, fall back to 1048576.
+	// The old 65536 default is too low for large clusters: GCS opens several sockets per node
+	// and hits EMFILE ('Too many open files') around 1000 nodes, which clients observe as
+	// "Failed to connect to GCS ... within 5 seconds". 1048576 is the hard limit most container
+	// runtimes grant (e.g. containerd base runtime spec); if a node allows less, `ulimit` fails
+	// and `ray start` continues with the inherited limit because the two are joined with ';'.
+	ulimitCmd := fmt.Sprintf("ulimit -n ${%s:-1048576}", utils.RAY_START_ULIMIT_OPEN_FILES)
 	// Generate the `ray start` command.
 	rayStartCmd := generateRayStartCommand(ctx, rayNodeType, rayStartParams, pod.Spec.Containers[utils.RayContainerIndex].Resources)
 
