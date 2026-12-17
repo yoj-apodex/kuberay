@@ -873,10 +873,12 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 
 		runningPods := corev1.PodList{}
 		for _, pod := range workerPods.Items {
-			// A terminating Pod can satisfy its Delete expectation once its Ray container
-			// stops, while the Pod object still exists. Exclude it from the running count
-			// so the diff does not delete healthy Pods (or create a replacement early).
-			if pod.DeletionTimestamp != nil {
+			// A terminating Pod whose Ray container has stopped can satisfy its Delete
+			// expectation while the Pod object still exists. Exclude only such Pods from
+			// the running count so the diff does not delete healthy Pods; a terminating
+			// Pod whose Ray container is still Running remains counted to avoid creating
+			// a replacement (double capacity).
+			if pod.DeletionTimestamp != nil && expectations.PodStoppedForDelete(&pod) {
 				continue
 			}
 			if _, ok := deletedWorkers[pod.Name]; !ok {
@@ -1009,10 +1011,11 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	// 1. Group existing pods by ray.io/worker-group-replica-index.
 	replicaMap := make(map[string][]corev1.Pod)
 	for _, pod := range workerPods {
-		// Terminating Pods no longer contribute to the running replica groups; if a
-		// group is missing a host, the incomplete-group cleanup below removes the rest
-		// atomically.
-		if pod.DeletionTimestamp != nil {
+		// Terminating Pods whose Ray container has stopped no longer contribute to the
+		// running replica groups; if a group is missing a host, the incomplete-group
+		// cleanup below removes the rest atomically. Terminating Pods whose Ray
+		// container is still Running stay in the group until they stop.
+		if pod.DeletionTimestamp != nil && expectations.PodStoppedForDelete(&pod) {
 			continue
 		}
 		if replicaName, ok := pod.Labels[utils.RayWorkerReplicaNameKey]; ok {
