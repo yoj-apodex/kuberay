@@ -102,12 +102,20 @@ func (r *rayClusterScaleExpectationImpl) isPodScaled(ctx context.Context, rp *ra
 		// while the old worker is still running (double capacity). Stale status on an
 		// unreachable node cannot be distinguished here, so reclaimer force-deletes
 		// that Pod instead of the operator guessing.
-		if pod.Spec.NodeName == "" || pod.Status.Phase != corev1.PodRunning || !isRayContainerRunning(pod) {
-			return true
-		}
-		return false
+		return PodStoppedForDelete(pod)
 	}
 	return false
+}
+
+// PodStoppedForDelete reports whether a terminating Pod can no longer be running
+// Ray work: it was never scheduled, is not in the Running phase, or its Ray
+// container is not in the Running state. Callers must only use this after
+// observing pod.DeletionTimestamp != nil.
+func PodStoppedForDelete(pod *corev1.Pod) bool {
+	if pod.Spec.NodeName == "" || pod.Status.Phase != corev1.PodRunning {
+		return true
+	}
+	return !isRayContainerRunning(pod)
 }
 
 // isRayContainerRunning reports whether the Pod's Ray container (always the first
