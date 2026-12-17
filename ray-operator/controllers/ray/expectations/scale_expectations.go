@@ -10,6 +10,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 )
 
 const HeadGroup = ""
@@ -85,6 +87,40 @@ func (r *rayClusterScaleExpectationImpl) isPodScaled(ctx context.Context, rp *ra
 	case Delete:
 		if err := r.Get(ctx, types.NamespacedName{Name: rp.name, Namespace: rp.namespace}, pod); err != nil {
 			return errors.IsNotFound(err)
+		}
+		if pod.DeletionTimestamp == nil {
+			// Tolerating the extreme case where the DELETE is not observed in the cache:
+			// keep the Create-style timeout so a missed delete cannot block the group
+			// forever.
+			return rp.recordTimestamp.Add(ExpectationsTimeout).Before(time.Now())
+		}
+		// The API server accepted the deletion. Treat the expectation as satisfied
+		// only when the Pod can no longer be running Ray work: never scheduled, not
+		// in Running phase, or the Ray container is no longer running. A healthy node
+		// terminating a still-running Ray container must keep waiting for the Pod to
+		// disappear, otherwise reconcilePods would immediately create a replacement
+		// while the old worker is still running (double capacity). Stale status on an
+		// unreachable node cannot be distinguished here, so reclaimer force-deletes
+		// that Pod instead of the operator guessing.
+		if pod.Spec.NodeName == "" || pod.Status.Phase != corev1.PodRunning || !isRayContainerRunning(pod) {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+// isRayContainerRunning reports whether the Pod's Ray container (always the first
+// container in the pod template) is currently in the Running state according to
+// the Pod status. Missing container status is treated as not running.
+func isRayContainerRunning(pod *corev1.Pod) bool {
+	if len(pod.Spec.Containers) <= utils.RayContainerIndex {
+		return false
+	}
+	rayContainerName := pod.Spec.Containers[utils.RayContainerIndex].Name
+	for _, containerStatus := range pod.Status.ContainerStatuses {
+		if containerStatus.Name == rayContainerName {
+			return containerStatus.State.Running != nil
 		}
 	}
 	return false
