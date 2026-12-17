@@ -108,11 +108,12 @@ func (r *rayClusterScaleExpectationImpl) isPodScaled(ctx context.Context, rp *ra
 }
 
 // PodStoppedForDelete reports whether a terminating Pod can no longer be running
-// Ray work: it was never scheduled, is not in the Running phase, or its Ray
-// container is not in the Running state. Callers must only use this after
-// observing pod.DeletionTimestamp != nil.
+// Ray work: it was never scheduled, or its Ray container is not in the Running
+// state. Pod phase alone is not enough: an unreachable node can flip Phase to
+// Unknown/Pending while the last reported container state is still Running.
+// Callers must only use this after observing pod.DeletionTimestamp != nil.
 func PodStoppedForDelete(pod *corev1.Pod) bool {
-	if pod.Spec.NodeName == "" || pod.Status.Phase != corev1.PodRunning {
+	if pod.Spec.NodeName == "" {
 		return true
 	}
 	return !isRayContainerRunning(pod)
