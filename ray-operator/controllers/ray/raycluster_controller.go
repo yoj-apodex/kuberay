@@ -711,7 +711,11 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			"Pod restart policy", headPod.Spec.RestartPolicy,
 			"Ray container terminated status", getRayContainerStateTerminated(headPod))
 
-		shouldDelete, reason := shouldDeletePod(headPod, rayv1.HeadNode)
+		shouldDelete := false
+		reason := "head Pod is already terminating; waiting for it to disappear"
+		if headPod.DeletionTimestamp == nil {
+			shouldDelete, reason = shouldDeletePod(headPod, rayv1.HeadNode)
+		}
 		logger.Info("reconcilePods", "head Pod", headPod.Name, "shouldDelete", shouldDelete, "reason", reason)
 		if shouldDelete {
 			if err := r.Delete(ctx, &headPod); err != nil {
@@ -799,11 +803,22 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			continue
 		}
 
+		terminatingWorkers := make(map[string]struct{})
+		for _, workerPod := range workerPods.Items {
+			if workerPod.DeletionTimestamp != nil {
+				terminatingWorkers[workerPod.Name] = struct{}{}
+			}
+		}
+
 		// Delete unhealthy worker Pods.
 		deletedWorkers := make(map[string]struct{})
 		deleted := struct{}{}
 		numDeletedUnhealthyWorkerPods := 0
 		for _, workerPod := range workerPods.Items {
+			if workerPod.DeletionTimestamp != nil {
+				logger.Info("reconcilePods", "worker Pod", workerPod.Name, "msg", "already terminating; waiting for it to disappear")
+				continue
+			}
 			shouldDelete, reason := shouldDeletePod(workerPod, rayv1.WorkerNode)
 			logger.Info("reconcilePods", "worker Pod", workerPod.Name, "shouldDelete", shouldDelete, "reason", reason)
 			if shouldDelete {
@@ -835,6 +850,12 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			pod.Name = podsToDelete
 			pod.Namespace = utils.GetNamespace(instance.ObjectMeta)
 			logger.Info("Deleting pod", "namespace", pod.Namespace, "name", pod.Name)
+			if _, terminating := terminatingWorkers[pod.Name]; terminating {
+				logger.Info("reconcilePods", "Pod", pod.Name, "msg", "already terminating; waiting for it to disappear")
+				r.rayClusterScaleExpectation.ExpectScalePod(pod.Namespace, instance.Name, worker.GroupName, pod.Name, expectations.Delete)
+				deletedWorkers[pod.Name] = deleted
+				continue
+			}
 			if err := r.Delete(ctx, &pod); err != nil {
 				if !errors.IsNotFound(err) {
 					logger.Info("reconcilePods", "Fail to delete Pod", pod.Name, "error", err)
@@ -852,6 +873,12 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 
 		runningPods := corev1.PodList{}
 		for _, pod := range workerPods.Items {
+			// A terminating Pod can satisfy its Delete expectation once its Ray container
+			// stops, while the Pod object still exists. Exclude it from the running count
+			// so the diff does not delete healthy Pods (or create a replacement early).
+			if pod.DeletionTimestamp != nil {
+				continue
+			}
 			if _, ok := deletedWorkers[pod.Name]; !ok {
 				runningPods.Items = append(runningPods.Items, pod)
 			}
@@ -982,6 +1009,12 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	// 1. Group existing pods by ray.io/worker-group-replica-index.
 	replicaMap := make(map[string][]corev1.Pod)
 	for _, pod := range workerPods {
+		// Terminating Pods no longer contribute to the running replica groups; if a
+		// group is missing a host, the incomplete-group cleanup below removes the rest
+		// atomically.
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
 		if replicaName, ok := pod.Labels[utils.RayWorkerReplicaNameKey]; ok {
 			replicaMap[replicaName] = append(replicaMap[replicaName], pod)
 		}
@@ -1002,6 +1035,9 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	// 3. Delete unhealthy replica groups.
 	deletedPods := make(map[string]struct{})
 	for _, pod := range workerPods {
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
 		if _, alreadyDeleted := deletedPods[pod.Name]; alreadyDeleted {
 			continue
 		}

@@ -677,6 +677,63 @@ func TestReconcile_RandomDelete_OK(t *testing.T) {
 	}
 }
 
+func TestReconcile_TerminatingPodsExcludedFromRunningCount(t *testing.T) {
+	setupTest(t)
+
+	// Desired state: 3 workers. Five worker Pods exist; pod4 and pod5 are
+	// terminating after a scale-down and their Ray containers have already
+	// stopped. Their Delete expectations are therefore satisfied while the Pod
+	// objects remain. The running count must exclude them so no healthy Pod is
+	// deleted, and no premature replacement is created.
+	testRayCluster.Spec.EnableInTreeAutoscaling = nil // allow random Pod deletion on diff < 0
+	testRayCluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = []string{}
+	now := metav1.Now()
+	for _, idx := range []int{4, 5} {
+		pod := testPods[idx].(*corev1.Pod)
+		pod.Finalizers = []string{"test/finalizer"}
+		pod.DeletionTimestamp = &now
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name:  "ray-worker",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+		}}
+	}
+
+	fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(testPods...).Build()
+	ctx := context.Background()
+
+	scaleExpectation := expectations.NewRayClusterScaleExpectation(fakeClient)
+	scaleExpectation.ExpectScalePod(namespaceStr, instanceName, groupNameStr, "pod4", expectations.Delete)
+	scaleExpectation.ExpectScalePod(namespaceStr, instanceName, groupNameStr, "pod5", expectations.Delete)
+
+	testRayClusterReconciler := &RayClusterReconciler{
+		Client:                     fakeClient,
+		Recorder:                   &events.FakeRecorder{},
+		Scheme:                     scheme.Scheme,
+		rayClusterScaleExpectation: scaleExpectation,
+	}
+
+	err := testRayClusterReconciler.reconcilePods(ctx, testRayCluster)
+	require.NoError(t, err, "Fail to reconcile Pods")
+
+	podList := corev1.PodList{}
+	err = fakeClient.List(ctx, &podList, &client.ListOptions{
+		LabelSelector: workerSelector,
+		Namespace:     namespaceStr,
+	})
+	require.NoError(t, err, "Fail to get pod list after reconcile")
+
+	healthyNames := []string{}
+	for _, pod := range podList.Items {
+		if pod.DeletionTimestamp == nil {
+			healthyNames = append(healthyNames, pod.Name)
+		}
+	}
+	assert.ElementsMatch(t, []string{"pod1", "pod2", "pod3"}, healthyNames,
+		"healthy worker Pods must not be deleted because of terminating Pods")
+	assert.Len(t, podList.Items, 5, "terminating Pod objects are still present and no replacement should be created")
+}
+
 func TestReconcile_PodDeleted_Diff0_OK(t *testing.T) {
 	setupTest(t)
 
