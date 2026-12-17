@@ -275,3 +275,155 @@ func TestIsPodScaledTimeout(t *testing.T) {
 	result = exp.isPodScaled(ctx, rp)
 	assert.True(t, result)
 }
+
+func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+	timeout := ExpectationsTimeout
+
+	tests := []struct {
+		name           string
+		modifyPod      func(*corev1.Pod)
+		age            time.Duration
+		expectedResult bool
+	}{
+		{
+			name: "terminating pod with running ray container waits for pod disappearance",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating pod with terminated ray container is satisfied",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+				}}
+			},
+			expectedResult: true,
+		},
+		{
+			name: "terminating pod with waiting ray container is satisfied",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}},
+				}}
+			},
+			expectedResult: true,
+		},
+		{
+			name: "terminating pod missing ray container status is satisfied",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "sidecar",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: true,
+		},
+		{
+			name: "terminating pod with unknown phase but running ray container waits",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodUnknown
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating pod with pending phase but running ray container waits",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodPending
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating unscheduled pod is satisfied",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Status.Phase = corev1.PodPending
+			},
+			expectedResult: true,
+		},
+		{
+			name: "terminating running pod without node name is treated as never scheduled",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Status.Phase = corev1.PodRunning
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: true,
+		},
+		{
+			name: "pod without deletion timestamp still uses create-style timeout",
+			modifyPod: func(_ *corev1.Pod) {
+				// No DeletionTimestamp yet: the DELETE has not been observed.
+			},
+			expectedResult: false,
+		},
+		{
+			name: "pod without deletion timestamp is released after timeout",
+			modifyPod: func(_ *corev1.Pod) {
+				// recordTimestamp is aged below; still no DeletionTimestamp.
+			},
+			age:            timeout + time.Second,
+			expectedResult: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "ray-worker"}},
+				},
+			}
+			tt.modifyPod(testPod)
+			if testPod.DeletionTimestamp != nil && len(testPod.Finalizers) == 0 {
+				testPod.Finalizers = []string{"test/finalizer"}
+			}
+			fakeClient := clientFake.NewClientBuilder().WithObjects(testPod).Build()
+			exp := &rayClusterScaleExpectationImpl{Client: fakeClient, itemsCache: nil}
+
+			rp := &rayPod{
+				name:            testPod.Name,
+				namespace:       testPod.Namespace,
+				action:          Delete,
+				recordTimestamp: time.Now().Add(-tt.age),
+			}
+			assert.Equal(t, tt.expectedResult, exp.isPodScaled(ctx, rp))
+		})
+	}
+}
