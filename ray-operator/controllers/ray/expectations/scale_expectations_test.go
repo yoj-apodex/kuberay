@@ -360,6 +360,32 @@ func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
 			expectedResult: true,
 		},
 		{
+			name: "terminating succeeded pod with running ray container waits",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodSucceeded
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating failed pod with running ray container waits",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: false,
+		},
+		{
 			name: "terminating pod with unknown phase but running ray container waits",
 			modifyPod: func(pod *corev1.Pod) {
 				pod.DeletionTimestamp = &now

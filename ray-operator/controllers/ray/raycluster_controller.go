@@ -874,6 +874,12 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 		activePods := corev1.PodList{}  // non-terminating Pods that may be chosen for scale-down deletion
 		for _, pod := range workerPods.Items {
 			if _, ok := deletedWorkers[pod.Name]; ok {
+				// DELETE was just issued for this Worker from WorkersToDelete. Keep
+				// counting it as running capacity until the Delete expectation observes
+				// it stopped or gone, so we never create a replacement in the same
+				// reconciliation while the old Worker may still be running. Exclude it
+				// from activePods so it is never chosen as a scale-down victim again.
+				runningPods.Items = append(runningPods.Items, pod)
 				continue
 			}
 			if pod.DeletionTimestamp != nil {
@@ -1058,12 +1064,8 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	}
 
 	// 3. Delete unhealthy replica groups.
-	deletedPods := make(map[string]struct{})
 	for _, pod := range workerPods {
 		if pod.DeletionTimestamp != nil {
-			continue
-		}
-		if _, alreadyDeleted := deletedPods[pod.Name]; alreadyDeleted {
 			continue
 		}
 		if shouldDelete, reason := shouldDeletePod(pod, rayv1.WorkerNode); shouldDelete {
@@ -1076,10 +1078,9 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 			if err := r.deletePods(ctx, instance, podsToDelete, worker.GroupName, reason); err != nil {
 				return err
 			}
-			// All Pods in the group have been deleted.
-			for _, p := range podsToDelete {
-				deletedPods[p.Name] = struct{}{}
-			}
+			// Requeue to avoid creating replacement replicas in this reconciliation
+			// while the deleted replica's Pods may still be running.
+			return fmt.Errorf("deleted unhealthy replica group %s, requeueing", replicaName)
 		}
 	}
 
@@ -1124,22 +1125,15 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	completeReplicaGroups := make(map[string]struct{})
 	deletableReplicaGroups := make(map[string]struct{})
 	for replicaName, podList := range replicaMap {
-		isComplete := true
 		hasTerminatingPod := false
 		for _, pod := range podList {
-			if _, isDeleted := deletedPods[pod.Name]; isDeleted {
-				isComplete = false
-				break
-			}
 			if pod.DeletionTimestamp != nil {
 				hasTerminatingPod = true
 			}
 		}
-		if isComplete {
-			completeReplicaGroups[replicaName] = struct{}{}
-			if !hasTerminatingPod {
-				deletableReplicaGroups[replicaName] = struct{}{}
-			}
+		completeReplicaGroups[replicaName] = struct{}{}
+		if !hasTerminatingPod {
+			deletableReplicaGroups[replicaName] = struct{}{}
 		}
 	}
 	numRunningReplicas := len(completeReplicaGroups)
