@@ -994,8 +994,18 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 // deletePods is a helper function to handle the deletion of a list of Pods, setting scale expectations
 // and recording events.
 func (r *RayClusterReconciler) deletePods(ctx context.Context, instance *rayv1.RayCluster, podsToDelete []corev1.Pod, groupName string, reason string) error {
+	logger := ctrl.LoggerFrom(ctx)
 	for i := range podsToDelete {
 		pod := podsToDelete[i]
+		if pod.DeletionTimestamp != nil {
+			// DELETE is already in flight (e.g. a terminating-running group member
+			// kept in replicaMap). Do not send DELETE again; keep the Delete
+			// expectation so the group stays gated until this Pod stops or
+			// disappears.
+			logger.Info("deletePods", "Pod", pod.Name, "msg", "already terminating; skipping DELETE and keeping Delete expectation")
+			r.rayClusterScaleExpectation.ExpectScalePod(pod.Namespace, instance.Name, groupName, pod.Name, expectations.Delete)
+			continue
+		}
 		if err := r.Delete(ctx, &pod); err != nil {
 			if errors.IsNotFound(err) {
 				continue

@@ -327,15 +327,35 @@ func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
 			expectedResult: true,
 		},
 		{
-			name: "terminating pod missing ray container status is satisfied",
+			name: "terminating scheduled pod missing ray container status waits",
 			modifyPod: func(pod *corev1.Pod) {
 				pod.DeletionTimestamp = &now
 				pod.Spec.NodeName = "node-1"
 				pod.Status.Phase = corev1.PodRunning
+				// Only a sidecar status is reported. The Ray container may already
+				// be running on an unreachable node, so keep waiting.
 				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 					Name:  "sidecar",
 					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 				}}
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating pending pod missing ray container status waits",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodPending
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating failed pod missing ray container status is satisfied",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodFailed
 			},
 			expectedResult: true,
 		},
@@ -426,4 +446,59 @@ func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
 			assert.Equal(t, tt.expectedResult, exp.isPodScaled(ctx, rp))
 		})
 	}
+}
+
+func TestIsPodScaledDeleteMissingRayStatusResolvedByTerminatedOrNotFound(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+
+	newTerminatingPod := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "test-pod",
+				Namespace:         "default",
+				Finalizers:        []string{"test/finalizer"},
+				DeletionTimestamp: &now,
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   "node-1",
+				Containers: []corev1.Container{{Name: "ray-worker"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  "sidecar",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}},
+			},
+		}
+	}
+
+	rp := &rayPod{
+		name:            "test-pod",
+		namespace:       "default",
+		action:          Delete,
+		recordTimestamp: time.Now(),
+	}
+
+	t.Run("Ray container Terminated satisfies", func(t *testing.T) {
+		pod := newTerminatingPod()
+		fakeClient := clientFake.NewClientBuilder().WithObjects(pod).Build()
+		exp := &rayClusterScaleExpectationImpl{Client: fakeClient, itemsCache: nil}
+
+		assert.False(t, exp.isPodScaled(ctx, rp), "sidecar-only status must keep the Delete expectation waiting")
+
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+			Name:  "ray-worker",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+		})
+		require.NoError(t, fakeClient.Status().Update(ctx, pod))
+		assert.True(t, exp.isPodScaled(ctx, rp), "Ray container Terminated must satisfy the Delete expectation")
+	})
+
+	t.Run("Pod NotFound satisfies", func(t *testing.T) {
+		fakeClient := clientFake.NewClientBuilder().Build()
+		exp := &rayClusterScaleExpectationImpl{Client: fakeClient, itemsCache: nil}
+		assert.True(t, exp.isPodScaled(ctx, rp), "NotFound must satisfy the Delete expectation")
+	})
 }
