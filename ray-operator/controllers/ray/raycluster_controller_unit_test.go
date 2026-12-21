@@ -786,6 +786,203 @@ func TestReconcile_TerminatingRunningWorkerCountsAsRunning(t *testing.T) {
 		"terminating Pod with a Running Ray container must prevent a replacement Pod")
 }
 
+func TestReconcile_TerminatingMissingRayStatusWaitsUntilStopped(t *testing.T) {
+	ctx := context.Background()
+
+	setupTerminatingPod3 := func(t *testing.T, statuses []corev1.ContainerStatus) (*RayClusterReconciler, client.Client, *corev1.Pod) {
+		t.Helper()
+		setupTest(t)
+		testRayCluster.Spec.EnableInTreeAutoscaling = nil
+		testRayCluster.Spec.WorkerGroupSpecs[0].ScaleStrategy.WorkersToDelete = []string{}
+		testPods = testPods[:4] // head + pod1 + pod2 + pod3
+
+		now := metav1.Now()
+		pod3 := testPods[3].(*corev1.Pod)
+		pod3.Finalizers = []string{"test/finalizer"}
+		pod3.DeletionTimestamp = &now
+		pod3.Spec.NodeName = "node-1"
+		pod3.Status.Phase = corev1.PodRunning
+		pod3.Status.ContainerStatuses = statuses
+
+		fakeClient := clientFake.NewClientBuilder().WithRuntimeObjects(testPods...).Build()
+		reconciler := &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   &events.FakeRecorder{},
+			Scheme:                     scheme.Scheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}
+		return reconciler, fakeClient, pod3
+	}
+
+	listWorkerNames := func(t *testing.T, fakeClient client.Client) []string {
+		t.Helper()
+		podList := corev1.PodList{}
+		require.NoError(t, fakeClient.List(ctx, &podList, &client.ListOptions{
+			LabelSelector: workerSelector,
+			Namespace:     namespaceStr,
+		}))
+		names := make([]string, 0, len(podList.Items))
+		for _, pod := range podList.Items {
+			names = append(names, pod.Name)
+		}
+		return names
+	}
+
+	t.Run("missing ray container status with only sidecar waits for ray termination", func(t *testing.T) {
+		statuses := []corev1.ContainerStatus{{
+			Name:  "sidecar",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}
+		reconciler, fakeClient, pod3 := setupTerminatingPod3(t, statuses)
+
+		require.NoError(t, reconciler.reconcilePods(ctx, testRayCluster))
+		assert.ElementsMatch(t, []string{"pod1", "pod2", "pod3"}, listWorkerNames(t, fakeClient),
+			"terminating Pod with only sidecar status must not cause a replacement Pod")
+
+		// Once the Ray container reports Terminated, the Pod no longer runs Ray
+		// work and a replacement may be created.
+		var updated corev1.Pod
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: pod3.Name, Namespace: namespaceStr}, &updated))
+		updated.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name:  "ray-worker",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+		}}
+		require.NoError(t, fakeClient.Status().Update(ctx, &updated))
+
+		require.NoError(t, reconciler.reconcilePods(ctx, testRayCluster))
+		names := listWorkerNames(t, fakeClient)
+		assert.Len(t, names, 4, "terminating Pod with Terminated Ray container must allow a replacement Pod")
+		assert.Contains(t, names, "pod3")
+	})
+
+	t.Run("missing ray container status with only sidecar waits until pod is gone", func(t *testing.T) {
+		statuses := []corev1.ContainerStatus{{
+			Name:  "sidecar",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}
+		reconciler, fakeClient, pod3 := setupTerminatingPod3(t, statuses)
+
+		require.NoError(t, reconciler.reconcilePods(ctx, testRayCluster))
+		assert.ElementsMatch(t, []string{"pod1", "pod2", "pod3"}, listWorkerNames(t, fakeClient))
+
+		// Simulate the reclaimer removing the stuck terminating Pod (NotFound).
+		var removing corev1.Pod
+		require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: pod3.Name, Namespace: namespaceStr}, &removing))
+		removing.Finalizers = nil
+		require.NoError(t, fakeClient.Update(ctx, &removing))
+		err := fakeClient.Get(ctx, types.NamespacedName{Name: pod3.Name, Namespace: namespaceStr}, &corev1.Pod{})
+		require.True(t, k8serrors.IsNotFound(err), "terminating Pod should be gone after its finalizer is removed")
+
+		require.NoError(t, reconciler.reconcilePods(ctx, testRayCluster))
+		names := listWorkerNames(t, fakeClient)
+		assert.Len(t, names, 3, "NotFound terminating Pod must allow a replacement Pod")
+		assert.NotContains(t, names, "pod3")
+	})
+}
+
+func TestReconcileMultiHost_DeletePodsSkipsAlreadyTerminating(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+
+	newReconciler := func(t *testing.T, pods ...*corev1.Pod) (*RayClusterReconciler, client.Client, *[]string) {
+		t.Helper()
+		deleteCalls := &[]string{}
+		objs := make([]client.Object, 0, len(pods))
+		for _, pod := range pods {
+			objs = append(objs, pod)
+		}
+		fakeClient := clientFake.NewClientBuilder().WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				*deleteCalls = append(*deleteCalls, obj.GetName())
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+		reconciler := &RayClusterReconciler{
+			Client:                     fakeClient,
+			Recorder:                   &events.FakeRecorder{},
+			Scheme:                     scheme.Scheme,
+			rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+		}
+		return reconciler, fakeClient, deleteCalls
+	}
+
+	makePod := func(clusterName, groupName, name, index string, terminating bool) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: namespaceStr,
+				Labels: map[string]string{
+					utils.RayClusterLabelKey:       clusterName,
+					utils.RayNodeGroupLabelKey:     groupName,
+					utils.RayWorkerReplicaNameKey:  "r0",
+					utils.RayWorkerReplicaIndexKey: index,
+				},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   "node-1",
+				Containers: []corev1.Container{{Name: "ray-worker"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}},
+			},
+		}
+		if terminating {
+			pod.Finalizers = []string{"test/finalizer"}
+			pod.DeletionTimestamp = &now
+		}
+		return pod
+	}
+
+	t.Run("autoscaler WorkersToDelete", func(t *testing.T) {
+		replicas := int32(1)
+		worker := &rayv1.WorkerGroupSpec{
+			GroupName:     "multi",
+			NumOfHosts:    2,
+			Replicas:      &replicas,
+			MinReplicas:   ptr.To[int32](0),
+			MaxReplicas:   ptr.To[int32](10),
+			ScaleStrategy: rayv1.ScaleStrategy{WorkersToDelete: []string{"r0-h1"}},
+		}
+		cluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: namespaceStr}}
+		pods := []*corev1.Pod{
+			makePod(cluster.Name, worker.GroupName, "r0-h0", "0", true),
+			makePod(cluster.Name, worker.GroupName, "r0-h1", "1", false),
+		}
+		reconciler, _, deleteCalls := newReconciler(t, pods...)
+
+		err := reconciler.reconcileMultiHostWorkerGroup(ctx, cluster, worker, []corev1.Pod{*pods[0], *pods[1]})
+		require.Error(t, err, "reconcileMultiHostWorkerGroup requeues after deleting Strategy pods")
+		assert.Equal(t, []string{"r0-h1"}, *deleteCalls,
+			"DELETE must only be sent to the non-terminating member")
+		assert.False(t, reconciler.rayClusterScaleExpectation.IsSatisfied(ctx, namespaceStr, cluster.Name, worker.GroupName),
+			"Delete expectation must wait for the terminating-running Pod to stop")
+	})
+
+	t.Run("incomplete replica group cleanup", func(t *testing.T) {
+		replicas := int32(1)
+		worker := &rayv1.WorkerGroupSpec{
+			GroupName:   "multi",
+			NumOfHosts:  2,
+			Replicas:    &replicas,
+			MinReplicas: ptr.To[int32](0),
+			MaxReplicas: ptr.To[int32](10),
+		}
+		cluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: namespaceStr}}
+		pod := makePod(cluster.Name, worker.GroupName, "r0-h0", "0", true)
+		reconciler, _, deleteCalls := newReconciler(t, pod)
+
+		err := reconciler.reconcileMultiHostWorkerGroup(ctx, cluster, worker, []corev1.Pod{*pod})
+		require.Error(t, err, "reconcileMultiHostWorkerGroup requeues after incomplete group cleanup")
+		assert.Empty(t, *deleteCalls, "DELETE must not be sent to an already terminating member")
+		assert.False(t, reconciler.rayClusterScaleExpectation.IsSatisfied(ctx, namespaceStr, cluster.Name, worker.GroupName),
+			"Delete expectation must wait for the terminating-running Pod to stop")
+	})
+}
+
 func TestReconcileMultiHost_TerminatingRunningPodKeepsReplicaGroup(t *testing.T) {
 	ctx := context.Background()
 	now := metav1.Now()

@@ -327,11 +327,33 @@ func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
 			expectedResult: true,
 		},
 		{
-			name: "terminating pod missing ray container status is satisfied",
+			name: "terminating scheduled pod with only sidecar status and missing ray container status waits",
 			modifyPod: func(pod *corev1.Pod) {
 				pod.DeletionTimestamp = &now
 				pod.Spec.NodeName = "node-1"
 				pod.Status.Phase = corev1.PodRunning
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "sidecar",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating scheduled pod without container statuses waits",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodPending
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating scheduled pod missing ray container status with terminal phase is satisfied",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodFailed
 				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
 					Name:  "sidecar",
 					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
