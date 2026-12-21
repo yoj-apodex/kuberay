@@ -303,6 +303,7 @@ func setupTest(t *testing.T) {
 	}
 	testRayCluster = &rayv1.RayCluster{
 		ObjectMeta: metav1.ObjectMeta{
+			UID:       "fixture-raycluster-uid",
 			Name:      instanceName,
 			Namespace: namespaceStr,
 		},
@@ -4729,4 +4730,56 @@ func TestGetGCSFTDeletionTimeout(t *testing.T) {
 			assert.Equal(t, tt.want, getGCSFTDeletionTimeout(cluster))
 		})
 	}
+}
+
+func TestHeadHistoryClusterUID(t *testing.T) {
+	setupTest(t)
+	ctx := context.Background()
+	testScheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(testScheme))
+	require.NoError(t, rayv1.AddToScheme(testScheme))
+	fakeClient := clientFake.NewClientBuilder().WithScheme(testScheme).Build()
+	r := &RayClusterReconciler{
+		Client: fakeClient, Recorder: record.NewFakeRecorder(4), Scheme: testScheme,
+		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+	}
+	r.options.DefaultContainerEnvs = []corev1.EnvVar{{Name: historyClusterUIDEnv, Value: "operator-default"}}
+	cluster := testRayCluster.DeepCopy()
+	head := &cluster.Spec.HeadGroupSpec.Template.Spec.Containers[utils.RayContainerIndex]
+	head.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "env"}}}}
+	head.Env = []corev1.EnvVar{
+		{Name: historyClusterUIDEnv, Value: "spoof"},
+		{Name: "ALIAS", Value: "$(RAY_HISTORY_CLUSTER_UID)"},
+		{Name: historyClusterUIDEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}},
+	}
+	cluster.UID = ""
+	require.ErrorContains(t, r.createHeadPod(ctx, *cluster, ""), "without RayCluster UID")
+	var pods corev1.PodList
+	require.NoError(t, fakeClient.List(ctx, &pods))
+	require.Empty(t, pods.Items)
+
+	cluster.UID = "db3c240d-edee-431b-b7a4-33d12d73e20e"
+	require.NoError(t, r.createHeadPod(ctx, *cluster, ""))
+	require.NoError(t, fakeClient.List(ctx, &pods))
+	require.Len(t, pods.Items, 1)
+	containers := pods.Items[0].Spec.Containers
+	require.NotEmpty(t, containers)
+	env := containers[utils.RayContainerIndex].Env
+	require.NotEmpty(t, env)
+	require.Equal(t, corev1.EnvVar{Name: "RAY_HISTORY_CLUSTER_UID", Value: string(cluster.UID)}, env[0])
+	require.Contains(t, env, corev1.EnvVar{Name: "ALIAS", Value: "$(RAY_HISTORY_CLUSTER_UID)"})
+	require.False(t, utils.EnvVarExists(historyClusterUIDEnv, env[1:]))
+	require.Len(t, containers[utils.RayContainerIndex].EnvFrom, 1)
+	for _, sidecar := range containers[1:] {
+		require.False(t, utils.EnvVarExists(historyClusterUIDEnv, sidecar.Env))
+	}
+
+	// The shared builder also feeds the Redis cleanup Job. Neither that Job nor
+	// workers should receive the controller-injected history identity.
+	r.options.DefaultContainerEnvs = nil
+	clean := testRayCluster.DeepCopy()
+	worker := r.buildWorkerPod(ctx, *clean, clean.Spec.WorkerGroupSpecs[0], "", 0, 0)
+	require.False(t, utils.EnvVarExists(historyClusterUIDEnv, worker.Spec.Containers[utils.RayContainerIndex].Env))
+	job := r.buildRedisCleanupJob(ctx, *clean)
+	require.False(t, utils.EnvVarExists(historyClusterUIDEnv, job.Spec.Template.Spec.Containers[utils.RayContainerIndex].Env))
 }
