@@ -1433,8 +1433,14 @@ func (r *RayClusterReconciler) createService(ctx context.Context, svc *corev1.Se
 	return nil
 }
 
+const historyClusterUIDEnv = "RAY_HISTORY_CLUSTER_UID"
+
 func (r *RayClusterReconciler) createHeadPod(ctx context.Context, instance rayv1.RayCluster, clusterHash string) error {
 	logger := ctrl.LoggerFrom(ctx)
+
+	if instance.UID == "" {
+		return errstd.New("cannot create head Pod without RayCluster UID")
+	}
 
 	// build the pod then create it
 	pod := r.buildHeadPod(ctx, instance)
@@ -1454,6 +1460,20 @@ func (r *RayClusterReconciler) createHeadPod(ctx context.Context, instance rayv1
 			return err
 		}
 	}
+
+	// Reserve the history identity after template, defaults and scheduler mutations.
+	// Explicit Env takes precedence over EnvFrom. Put it first for $(...) expansion
+	// and allocate a new slice so aliases cannot overwrite the source template.
+	// buildHeadPod is also used by the Redis cleanup Job, which must not inherit it.
+	head := &pod.Spec.Containers[utils.RayContainerIndex]
+	env := make([]corev1.EnvVar, 0, len(head.Env)+1)
+	env = append(env, corev1.EnvVar{Name: historyClusterUIDEnv, Value: string(instance.UID)})
+	for _, variable := range head.Env {
+		if variable.Name != historyClusterUIDEnv {
+			env = append(env, variable)
+		}
+	}
+	head.Env = env
 
 	if err := r.Create(ctx, &pod); err != nil {
 		r.Recorder.Eventf(&instance, corev1.EventTypeWarning, string(utils.FailedToCreateHeadPod), "Failed to create head Pod %s/%s, %v", pod.Namespace, pod.Name, err)
