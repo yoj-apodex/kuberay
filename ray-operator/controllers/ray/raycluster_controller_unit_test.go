@@ -951,7 +951,7 @@ func TestReconcile_WorkersToDeletePausesReplacementUntilStopped(t *testing.T) {
 
 func TestReconcileMultiHost_UnhealthyGroupRequeuesWithoutReplacement(t *testing.T) {
 	ctx := context.Background()
-	replicas := int32(1)
+	replicas := int32(2)
 	worker := &rayv1.WorkerGroupSpec{
 		GroupName:   "multi",
 		NumOfHosts:  2,
@@ -970,16 +970,16 @@ func TestReconcileMultiHost_UnhealthyGroupRequeuesWithoutReplacement(t *testing.
 	}
 	cluster := &rayv1.RayCluster{ObjectMeta: metav1.ObjectMeta{Name: "cluster", Namespace: namespaceStr}}
 
-	makePod := func(name, index string, failed bool) *corev1.Pod {
+	makePod := func(replica, index string, failed bool) *corev1.Pod {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:       name,
+				Name:       replica + "-h" + index,
 				Namespace:  namespaceStr,
 				Finalizers: []string{"test/finalizer"},
 				Labels: map[string]string{
 					utils.RayClusterLabelKey:       cluster.Name,
 					utils.RayNodeGroupLabelKey:     worker.GroupName,
-					utils.RayWorkerReplicaNameKey:  "r0",
+					utils.RayWorkerReplicaNameKey:  replica,
 					utils.RayWorkerReplicaIndexKey: index,
 				},
 			},
@@ -1005,30 +1005,55 @@ func TestReconcileMultiHost_UnhealthyGroupRequeuesWithoutReplacement(t *testing.
 		return pod
 	}
 
-	podA := makePod("r0-h0", "0", true)
-	podB := makePod("r0-h1", "1", false)
-	fakeClient := clientFake.NewClientBuilder().WithObjects(podA, podB).Build()
-	reconciler := &RayClusterReconciler{
-		Client:                     fakeClient,
-		Recorder:                   &events.FakeRecorder{},
-		Scheme:                     scheme.Scheme,
-		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
-	}
+	// A running sibling with a finalizer can block the next reconciliation
+	// for the entire worker group. Issue all deletes before waiting for it.
+	for _, tc := range []struct {
+		name       string
+		incomplete bool
+		bothFailed bool
+	}{
+		{name: "two unhealthy replicas"},
+		{name: "two failed hosts in the same replica", bothFailed: true},
+		{name: "incomplete and unhealthy replicas", incomplete: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pods := []corev1.Pod{
+				*makePod("replica-0", "0", false),
+				*makePod("replica-1", "0", false),
+				*makePod("replica-1", "1", true),
+			}
+			if !tc.incomplete {
+				pods = append(pods, *makePod("replica-0", "1", true))
+			}
+			if tc.bothFailed {
+				pods[1] = *makePod("replica-1", "0", true)
+			}
+			var deleted []string
+			fakeClient := clientFake.NewClientBuilder().WithLists(&corev1.PodList{Items: pods}).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					deleted = append(deleted, obj.GetName())
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			reconciler := &RayClusterReconciler{
+				Client:                     fakeClient,
+				Recorder:                   &events.FakeRecorder{},
+				Scheme:                     scheme.Scheme,
+				rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(fakeClient),
+			}
 
-	err := reconciler.reconcileMultiHostWorkerGroup(ctx, cluster, worker, []corev1.Pod{*podA, *podB})
-	require.Error(t, err, "reconcileMultiHostWorkerGroup must requeue after deleting an unhealthy replica group")
-
-	podList := corev1.PodList{}
-	require.NoError(t, fakeClient.List(ctx, &podList, client.InNamespace(namespaceStr)))
-	names := make([]string, 0, len(podList.Items))
-	for _, pod := range podList.Items {
-		names = append(names, pod.Name)
+			err := reconciler.reconcileMultiHostWorkerGroup(ctx, cluster, worker, pods)
+			require.ErrorContains(t, err, "requeueing")
+			require.Len(t, deleted, len(pods), "each host should receive exactly one DELETE")
+			assert.False(t, reconciler.rayClusterScaleExpectation.IsSatisfied(ctx, namespaceStr, cluster.Name, worker.GroupName))
+			var got corev1.PodList
+			require.NoError(t, fakeClient.List(ctx, &got, client.InNamespace(namespaceStr)))
+			require.Len(t, got.Items, len(pods), "no replacement Pods may be created")
+			for _, pod := range got.Items {
+				assert.NotNil(t, pod.DeletionTimestamp, "expected DELETE for %s", pod.Name)
+			}
+		})
 	}
-	assert.ElementsMatch(t, []string{"r0-h0", "r0-h1"}, names,
-		"healthy replica member must not be replaced in the same reconcile that deleted its group")
-	var sibling corev1.Pod
-	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: "r0-h1", Namespace: namespaceStr}, &sibling))
-	require.NotNil(t, sibling.DeletionTimestamp, "healthy sibling should be terminating, not replaced")
 }
 
 func TestReconcileMultiHost_DeletePodsSkipsAlreadyTerminating(t *testing.T) {

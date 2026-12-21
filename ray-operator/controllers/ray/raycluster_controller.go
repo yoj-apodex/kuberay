@@ -1332,6 +1332,20 @@ func (r *RayClusterReconciler) deletePods(ctx context.Context, instance *rayv1.R
 	return nil
 }
 
+func shouldDeleteReplicaGroup(pods []corev1.Pod, numHosts int32) (bool, string) {
+	if len(pods) < int(numHosts) {
+		return true, "cleanup of incomplete multi-host group"
+	}
+	for _, pod := range pods {
+		if pod.DeletionTimestamp == nil {
+			if remove, reason := shouldDeletePod(pod, rayv1.WorkerNode); remove {
+				return true, reason
+			}
+		}
+	}
+	return false, ""
+}
+
 // reconcileMultiHostWorkerGroup handles reconciliation and Pod deletion for worker groups with NumOfHosts > 1 when
 // the RayMultihostIndexing feature is enabled. This function is responsible for:
 // 1. Deleting incomplete or unhealthy multi-host groups atomically.
@@ -1355,50 +1369,24 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 		}
 	}
 
-	// 2. Clean up incomplete replica groups with deleted Pods caused by external deletion.
-	for replicaName, podList := range replicaMap {
-		if len(podList) < int(worker.NumOfHosts) {
-			logger.Info("Found incomplete multi-host replica group, deleting all remaining pods to maintain atomicity.", "group", worker.GroupName, "replica", replicaName, "found", len(podList), "expected", worker.NumOfHosts)
-			if err := r.deletePods(ctx, instance, podList, worker.GroupName, "cleanup of incomplete multi-host group"); err != nil {
-				return err
-			}
-			// Requeue to avoid creating new Pods on this reconciliation.
-			return fmt.Errorf("cleaned up incomplete replica group %s, requeueing", replicaName)
+	// 2. A pending Delete expectation gates the entire worker group. Clean up
+	// every incomplete or unhealthy replica before waiting for any one of them.
+	deletedGroups := 0
+	for replicaName, pods := range replicaMap {
+		remove, reason := shouldDeleteReplicaGroup(pods, worker.NumOfHosts)
+		if !remove {
+			continue
 		}
+		logger.Info("Deleting replica group.", "group", worker.GroupName, "replica", replicaName, "reason", reason)
+		if err := r.deletePods(ctx, instance, pods, worker.GroupName, reason); err != nil {
+			return err
+		}
+		deletedGroups++
 	}
 
-	// 3. Delete unhealthy replica groups.
-	deletedPods := make(map[string]struct{})
-	deletedUnhealthyReplicaGroups := 0
-	for _, pod := range workerPods {
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-		if _, alreadyDeleted := deletedPods[pod.Name]; alreadyDeleted {
-			continue
-		}
-		shouldDelete, reason := shouldDeletePod(pod, rayv1.WorkerNode)
-		if shouldDelete {
-			replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
-			podsToDelete, ok := replicaMap[replicaName]
-			if !ok {
-				continue
-			}
-			logger.Info("Deleting unhealthy replica group.", "group", worker.GroupName, "replica", replicaName, "reason", reason)
-			if err := r.deletePods(ctx, instance, podsToDelete, worker.GroupName, reason); err != nil {
-				return err
-			}
-			deletedUnhealthyReplicaGroups++
-			// All Pods in the group have been deleted.
-			for _, p := range podsToDelete {
-				deletedPods[p.Name] = struct{}{}
-			}
-		}
-	}
-	if deletedUnhealthyReplicaGroups > 0 {
-		// Requeue before scale-up/scale-down decisions so a replacement replica group is
-		// not created while the deleted group's Ray containers may still be running.
-		return fmt.Errorf("deleted %d unhealthy replica groups, requeueing", deletedUnhealthyReplicaGroups)
+	// 3. Never create replacements while deleted hosts may still be running.
+	if deletedGroups > 0 {
+		return fmt.Errorf("deleted %d replica groups, requeueing", deletedGroups)
 	}
 
 	// 4. Handle explicit deletions from the autoscaler.
@@ -1431,33 +1419,15 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 
 	// 5. Calculate Pod diff for scaling up or down by NumOfHosts.
 
-	// completeReplicaGroups counts replicas still running (a terminating Pod whose
-	// Ray container is still Running keeps its replica complete, preventing early
-	// replacement). deletableReplicaGroups excludes any replica with a terminating
-	// Pod: such a replica is already going away and must not be selected as a
-	// scale-down victim ahead of a healthy replica.
-	completeReplicaGroups := make(map[string]struct{})
+	// All remaining groups are complete. Terminating hosts still running Ray
+	// count toward capacity, but their groups must not be selected for scale-down.
 	deletableReplicaGroups := make(map[string]struct{})
-	for replicaName, podList := range replicaMap {
-		isComplete := true
-		hasTerminatingPod := false
-		for _, pod := range podList {
-			if _, isDeleted := deletedPods[pod.Name]; isDeleted {
-				isComplete = false
-				break
-			}
-			if pod.DeletionTimestamp != nil {
-				hasTerminatingPod = true
-			}
-		}
-		if isComplete {
-			completeReplicaGroups[replicaName] = struct{}{}
-			if !hasTerminatingPod {
-				deletableReplicaGroups[replicaName] = struct{}{}
-			}
+	for replicaName, pods := range replicaMap {
+		if !slices.ContainsFunc(pods, func(p corev1.Pod) bool { return p.DeletionTimestamp != nil }) {
+			deletableReplicaGroups[replicaName] = struct{}{}
 		}
 	}
-	numRunningReplicas := len(completeReplicaGroups)
+	numRunningReplicas := len(replicaMap)
 	numExpectedWorkerPods := int(utils.GetWorkerGroupDesiredReplicas(*worker))
 
 	// Ensure that if numExpectedWorkerPods is not a multiple of NumOfHosts, we log an error.
@@ -1470,14 +1440,9 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 
 	// Track full replica groups to determine next replica index to assign to.
 	validReplicaIndices := make(map[int]bool)
-	for replicaName := range completeReplicaGroups {
-		if len(replicaMap[replicaName]) > 0 {
-			pod := replicaMap[replicaName][0]
-			if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
-				if index, err := strconv.Atoi(indexStr); err == nil {
-					validReplicaIndices[index] = true
-				}
-			}
+	for _, pods := range replicaMap {
+		if index, err := strconv.Atoi(pods[0].Labels[utils.RayWorkerReplicaIndexKey]); err == nil {
+			validReplicaIndices[index] = true
 		}
 	}
 	logger.Info("Reconciling multi-host group", "group", worker.GroupName, "expectedReplicas", numExpectedReplicas, "runningReplicas", numRunningReplicas, "replicasToCreate", replicasToCreate, "inUseIndices", validReplicaIndices)
