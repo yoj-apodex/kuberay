@@ -1028,6 +1028,20 @@ func (r *RayClusterReconciler) deletePods(ctx context.Context, instance *rayv1.R
 	return nil
 }
 
+func shouldDeleteReplicaGroup(pods []corev1.Pod, numHosts int32) (bool, string) {
+	if len(pods) < int(numHosts) {
+		return true, "cleanup of incomplete multi-host group"
+	}
+	for _, pod := range pods {
+		if pod.DeletionTimestamp == nil {
+			if remove, reason := shouldDeletePod(pod, rayv1.WorkerNode); remove {
+				return true, reason
+			}
+		}
+	}
+	return false, ""
+}
+
 // reconcileMultiHostWorkerGroup handles reconciliation and Pod deletion for worker groups with NumOfHosts > 1 when
 // the RayMultihostIndexing feature is enabled. This function is responsible for:
 // 1. Deleting incomplete or unhealthy multi-host groups atomically.
@@ -1051,37 +1065,24 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 		}
 	}
 
-	// 2. Clean up incomplete replica groups with deleted Pods caused by external deletion.
-	for replicaName, podList := range replicaMap {
-		if len(podList) < int(worker.NumOfHosts) {
-			logger.Info("Found incomplete multi-host replica group, deleting all remaining pods to maintain atomicity.", "group", worker.GroupName, "replica", replicaName, "found", len(podList), "expected", worker.NumOfHosts)
-			if err := r.deletePods(ctx, instance, podList, worker.GroupName, "cleanup of incomplete multi-host group"); err != nil {
-				return err
-			}
-			// Requeue to avoid creating new Pods on this reconciliation.
-			return fmt.Errorf("cleaned up incomplete replica group %s, requeueing", replicaName)
-		}
-	}
-
-	// 3. Delete unhealthy replica groups.
-	for _, pod := range workerPods {
-		if pod.DeletionTimestamp != nil {
+	// 2. A pending Delete expectation gates the entire worker group. Clean up
+	// every incomplete or unhealthy replica before waiting for any one of them.
+	deletedGroups := 0
+	for replicaName, pods := range replicaMap {
+		remove, reason := shouldDeleteReplicaGroup(pods, worker.NumOfHosts)
+		if !remove {
 			continue
 		}
-		if shouldDelete, reason := shouldDeletePod(pod, rayv1.WorkerNode); shouldDelete {
-			replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
-			podsToDelete, ok := replicaMap[replicaName]
-			if !ok {
-				continue
-			}
-			logger.Info("Deleting unhealthy replica group.", "group", worker.GroupName, "replica", replicaName, "reason", reason)
-			if err := r.deletePods(ctx, instance, podsToDelete, worker.GroupName, reason); err != nil {
-				return err
-			}
-			// Requeue to avoid creating replacement replicas in this reconciliation
-			// while the deleted replica's Pods may still be running.
-			return fmt.Errorf("deleted unhealthy replica group %s, requeueing", replicaName)
+		logger.Info("Deleting replica group.", "group", worker.GroupName, "replica", replicaName, "reason", reason)
+		if err := r.deletePods(ctx, instance, pods, worker.GroupName, reason); err != nil {
+			return err
 		}
+		deletedGroups++
+	}
+
+	// 3. Never create replacements while deleted hosts may still be running.
+	if deletedGroups > 0 {
+		return fmt.Errorf("deleted %d replica groups, requeueing", deletedGroups)
 	}
 
 	// 4. Handle explicit deletions from the autoscaler.
