@@ -24,6 +24,9 @@ const (
 	Create ScaleAction = "create"
 	// Delete action
 	Delete ScaleAction = "delete"
+	// WorkerDelete waits for the informer to see the deletion. Single-host
+	// reconciliation accounts for any remaining capacity in its Pod list.
+	WorkerDelete ScaleAction = "worker-delete"
 )
 
 const (
@@ -84,57 +87,50 @@ func (r *rayClusterScaleExpectationImpl) isPodScaled(ctx context.Context, rp *ra
 		//   before the second reconciliation. This would lead to never satisfying the expected condition.
 		//   Avoid this by setting a timeout.
 		return rp.recordTimestamp.Add(ExpectationsTimeout).Before(time.Now())
-	case Delete:
+	case Delete, WorkerDelete:
 		if err := r.Get(ctx, types.NamespacedName{Name: rp.name, Namespace: rp.namespace}, pod); err != nil {
 			return errors.IsNotFound(err)
 		}
-		if pod.DeletionTimestamp == nil {
-			// Tolerating the extreme case where the DELETE is not observed in the cache:
-			// keep the Create-style timeout so a missed delete cannot block the group
-			// forever.
-			return rp.recordTimestamp.Add(ExpectationsTimeout).Before(time.Now())
-		}
-		// The API server accepted the deletion. Treat the expectation as satisfied
-		// only when the Pod can no longer be running Ray work: never scheduled, in a
-		// terminal phase, or the Ray container is no longer running. A healthy node
-		// terminating a still-running Ray container must keep waiting for the Pod to
-		// disappear, otherwise reconcilePods would immediately create a replacement
-		// while the old worker is still running (double capacity). Stale status on an
-		// unreachable node cannot be distinguished here, so reclaimer force-deletes
-		// that Pod instead of the operator guessing.
-		return PodStoppedForDelete(pod)
+		// A stale active Pod could cause a second scale-down. Never release
+		// an unobserved DELETE based on elapsed time.
+		return pod.DeletionTimestamp != nil && (rp.action == WorkerDelete || PodStoppedForDelete(pod))
 	}
 	return false
 }
 
-// PodStoppedForDelete reports whether a terminating Pod can no longer be running
-// Ray work: it was never scheduled, has no Ray container, or its Ray container
-// is not in the Running state. The Ray container status takes priority over Pod
-// phase: a terminal phase with a still-Running Ray container is an inconsistent
-// state and waits like any other terminating-running Pod. Only when the Ray
-// container status is missing does a terminal Pod phase satisfy the
-// expectation; a scheduled non-terminal Pod with no reported Ray status still
-// waits, because kubelet may only have reported sidecar statuses while Ray is
-// running.
-// Callers must only use this after observing pod.DeletionTimestamp != nil.
+// PodStoppedForDelete determines when a terminating Pod can release its slot.
+// After scheduling, missing, empty or Waiting status may be stale if kubelet
+// stopped reporting during startup. Keep the slot until termination is observed
+// or the Pod disappears. A reported Running state overrides terminal phase.
 func PodStoppedForDelete(pod *corev1.Pod) bool {
 	if pod.Spec.NodeName == "" {
 		return true
 	}
-	if len(pod.Spec.Containers) <= utils.RayContainerIndex {
-		return true
+	if len(pod.Spec.Containers) > utils.RayContainerIndex {
+		if status, found := findRayContainerStatus(pod); found {
+			if status.State.Running != nil {
+				return false
+			}
+			if status.State.Terminated != nil {
+				return true
+			}
+		}
 	}
+	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+}
+
+// findRayContainerStatus returns the Pod's Ray container (always the first
+// container in the pod template) status and whether it has been reported in the
+// Pod status. Callers must distinguish a missing status from a reported
+// non-Running state.
+func findRayContainerStatus(pod *corev1.Pod) (corev1.ContainerStatus, bool) {
 	rayContainerName := pod.Spec.Containers[utils.RayContainerIndex].Name
 	for _, containerStatus := range pod.Status.ContainerStatuses {
 		if containerStatus.Name == rayContainerName {
-			return containerStatus.State.Running == nil
+			return containerStatus, true
 		}
 	}
-	// Scheduled Pod without a reported Ray container status: trust only a
-	// terminal Pod phase. Otherwise wait for the Pod to disappear (or let the
-	// reclaimer force-delete an unreachable Pod) rather than risking a
-	// replacement while the old worker is still running.
-	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+	return corev1.ContainerStatus{}, false
 }
 
 func (r *rayClusterScaleExpectationImpl) IsSatisfied(ctx context.Context, namespace, rayClusterName, group string) (isSatisfied bool) {

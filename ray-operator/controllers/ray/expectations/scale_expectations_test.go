@@ -314,7 +314,7 @@ func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
 			expectedResult: true,
 		},
 		{
-			name: "terminating pod with waiting ray container is satisfied",
+			name: "terminating pod with waiting ray container waits",
 			modifyPod: func(pod *corev1.Pod) {
 				pod.DeletionTimestamp = &now
 				pod.Spec.NodeName = "node-1"
@@ -324,7 +324,7 @@ func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
 					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}},
 				}}
 			},
-			expectedResult: true,
+			expectedResult: false,
 		},
 		{
 			name: "terminating scheduled pod with only sidecar status and missing ray container status waits",
@@ -473,19 +473,19 @@ func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
 			expectedResult: true,
 		},
 		{
-			name: "pod without deletion timestamp still uses create-style timeout",
+			name: "pod without deletion timestamp waits",
 			modifyPod: func(_ *corev1.Pod) {
 				// No DeletionTimestamp yet: the DELETE has not been observed.
 			},
 			expectedResult: false,
 		},
 		{
-			name: "pod without deletion timestamp is released after timeout",
+			name: "pod without deletion timestamp waits even after timeout",
 			modifyPod: func(_ *corev1.Pod) {
 				// recordTimestamp is aged below; still no DeletionTimestamp.
 			},
 			age:            timeout + time.Second,
-			expectedResult: true,
+			expectedResult: false,
 		},
 	}
 
@@ -511,6 +511,8 @@ func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
 				recordTimestamp: time.Now().Add(-tt.age),
 			}
 			assert.Equal(t, tt.expectedResult, exp.isPodScaled(ctx, rp))
+			rp.action = WorkerDelete
+			assert.Equal(t, testPod.DeletionTimestamp != nil, exp.isPodScaled(ctx, rp))
 		})
 	}
 }
