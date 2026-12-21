@@ -375,6 +375,71 @@ func TestIsPodScaledDeleteWithDeletionTimestamp(t *testing.T) {
 			expectedResult: false,
 		},
 		{
+			name: "terminating pod with failed phase but running ray container waits",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating pod with succeeded phase but running ray container waits",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodSucceeded
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: false,
+		},
+		{
+			name: "terminating pod with failed phase and terminated ray container is satisfied",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodFailed
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}},
+				}}
+			},
+			expectedResult: true,
+		},
+		{
+			name: "terminating pod with succeeded phase and waiting ray container is satisfied",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodSucceeded
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "ray-worker",
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}},
+				}}
+			},
+			expectedResult: true,
+		},
+		{
+			name: "terminating scheduled pod missing ray container status with succeeded phase is satisfied",
+			modifyPod: func(pod *corev1.Pod) {
+				pod.DeletionTimestamp = &now
+				pod.Spec.NodeName = "node-1"
+				pod.Status.Phase = corev1.PodSucceeded
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+					Name:  "sidecar",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}}
+			},
+			expectedResult: true,
+		},
+		{
 			name: "terminating pod with pending phase but running ray container waits",
 			modifyPod: func(pod *corev1.Pod) {
 				pod.DeletionTimestamp = &now

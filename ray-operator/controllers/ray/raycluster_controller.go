@@ -1175,6 +1175,11 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 		activePods := corev1.PodList{}  // non-terminating Pods that may be chosen for scale-down deletion
 		for _, pod := range workerPods.Items {
 			if _, ok := deletedWorkers[pod.Name]; ok {
+				// This round's DELETE has not been observed in the local copy yet, so
+				// keep the just-deleted Pod in the running count until its Ray
+				// container stops (preventing a same-round replacement) while never
+				// selecting it as a scale-down victim.
+				runningPods.Items = append(runningPods.Items, pod)
 				continue
 			}
 			if pod.DeletionTimestamp != nil {
@@ -1364,6 +1369,7 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 
 	// 3. Delete unhealthy replica groups.
 	deletedPods := make(map[string]struct{})
+	deletedUnhealthyReplicaGroups := 0
 	for _, pod := range workerPods {
 		if pod.DeletionTimestamp != nil {
 			continue
@@ -1382,11 +1388,17 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 			if err := r.deletePods(ctx, instance, podsToDelete, worker.GroupName, reason); err != nil {
 				return err
 			}
+			deletedUnhealthyReplicaGroups++
 			// All Pods in the group have been deleted.
 			for _, p := range podsToDelete {
 				deletedPods[p.Name] = struct{}{}
 			}
 		}
+	}
+	if deletedUnhealthyReplicaGroups > 0 {
+		// Requeue before scale-up/scale-down decisions so a replacement replica group is
+		// not created while the deleted group's Ray containers may still be running.
+		return fmt.Errorf("deleted %d unhealthy replica groups, requeueing", deletedUnhealthyReplicaGroups)
 	}
 
 	// 4. Handle explicit deletions from the autoscaler.
