@@ -360,6 +360,7 @@ const (
 	// Worker Pod event list
 	CreatedWorkerPod                  K8sEventType = "CreatedWorkerPod"
 	FailedToCreateWorkerPod           K8sEventType = "FailedToCreateWorkerPod"
+	WorkerTerminationDelayed          K8sEventType = "WorkerTerminationDelayed"
 	DeletedWorkerPod                  K8sEventType = "DeletedWorkerPod"
 	FailedToDeleteWorkerPod           K8sEventType = "FailedToDeleteWorkerPod"
 	FailedToDeleteWorkerPodCollection K8sEventType = "FailedToDeleteWorkerPodCollection"

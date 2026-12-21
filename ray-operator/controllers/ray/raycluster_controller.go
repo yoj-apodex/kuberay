@@ -66,6 +66,7 @@ func NewReconciler(ctx context.Context, mgr manager.Manager, options RayClusterR
 
 	return &RayClusterReconciler{
 		Client:                     mgr.GetClient(),
+		apiReader:                  mgr.GetAPIReader(),
 		Scheme:                     mgr.GetScheme(),
 		Recorder:                   mgr.GetEventRecorderFor("raycluster-controller"),
 		rayClusterScaleExpectation: expectations.NewRayClusterScaleExpectation(mgr.GetClient()),
@@ -76,6 +77,7 @@ func NewReconciler(ctx context.Context, mgr manager.Manager, options RayClusterR
 // RayClusterReconciler reconciles a RayCluster object
 type RayClusterReconciler struct {
 	client.Client
+	apiReader                  client.Reader
 	Scheme                     *k8sruntime.Scheme
 	Recorder                   record.EventRecorder
 	rayClusterScaleExpectation expectations.RayClusterScaleExpectation
@@ -711,7 +713,11 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			"Pod restart policy", headPod.Spec.RestartPolicy,
 			"Ray container terminated status", getRayContainerStateTerminated(headPod))
 
-		shouldDelete, reason := shouldDeletePod(headPod, rayv1.HeadNode)
+		shouldDelete := false
+		reason := "head Pod is already terminating; waiting for it to disappear"
+		if headPod.DeletionTimestamp == nil {
+			shouldDelete, reason = shouldDeletePod(headPod, rayv1.HeadNode)
+		}
 		logger.Info("reconcilePods", "head Pod", headPod.Name, "shouldDelete", shouldDelete, "reason", reason)
 		if shouldDelete {
 			if err := r.Delete(ctx, &headPod); err != nil {
@@ -799,23 +805,26 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			continue
 		}
 
+		activeByName := make(map[string]*corev1.Pod, len(workerPods.Items))
 		// Delete unhealthy worker Pods.
-		deletedWorkers := make(map[string]struct{})
-		deleted := struct{}{}
 		numDeletedUnhealthyWorkerPods := 0
-		for _, workerPod := range workerPods.Items {
+		for i, workerPod := range workerPods.Items {
+			if workerPod.DeletionTimestamp != nil {
+				logger.Info("reconcilePods", "worker Pod", workerPod.Name, "msg", "already terminating; waiting for it to disappear")
+				continue
+			}
+			activeByName[workerPod.Name] = &workerPods.Items[i]
 			shouldDelete, reason := shouldDeletePod(workerPod, rayv1.WorkerNode)
 			logger.Info("reconcilePods", "worker Pod", workerPod.Name, "shouldDelete", shouldDelete, "reason", reason)
 			if shouldDelete {
 				numDeletedUnhealthyWorkerPods++
-				deletedWorkers[workerPod.Name] = deleted
-				if err := r.Delete(ctx, &workerPod); err != nil {
+				if err := r.deleteWorkerPod(ctx, &workerPod); err != nil {
 					r.Recorder.Eventf(instance, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod),
 						"Failed deleting worker Pod %s/%s; Pod status: %s; Pod restart policy: %s; Ray container terminated status: %v, %v",
 						workerPod.Namespace, workerPod.Name, workerPod.Status.Phase, workerPod.Spec.RestartPolicy, getRayContainerStateTerminated(workerPod), err)
 					return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
 				}
-				r.rayClusterScaleExpectation.ExpectScalePod(workerPod.Namespace, instance.Name, worker.GroupName, workerPod.Name, expectations.Delete)
+				r.rayClusterScaleExpectation.ExpectScalePod(workerPod.Namespace, instance.Name, worker.GroupName, workerPod.Name, expectations.WorkerDelete)
 				r.Recorder.Eventf(instance, corev1.EventTypeNormal, string(utils.DeletedWorkerPod),
 					"Deleted worker Pod %s/%s; Pod status: %s; Pod restart policy: %s; Ray container terminated status: %v",
 					workerPod.Namespace, workerPod.Name, workerPod.Status.Phase, workerPod.Spec.RestartPolicy, getRayContainerStateTerminated(workerPod))
@@ -830,31 +839,64 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 		// Always remove the specified WorkersToDelete - regardless of the value of Replicas.
 		// Essentially WorkersToDelete has to be deleted to meet the expectations of the Autoscaler.
 		logger.Info("reconcilePods", "removing the pods in the scaleStrategy of", worker.GroupName)
-		for _, podsToDelete := range worker.ScaleStrategy.WorkersToDelete {
-			pod := corev1.Pod{}
-			pod.Name = podsToDelete
-			pod.Namespace = utils.GetNamespace(instance.ObjectMeta)
-			logger.Info("Deleting pod", "namespace", pod.Namespace, "name", pod.Name)
-			if err := r.Delete(ctx, &pod); err != nil {
-				if !errors.IsNotFound(err) {
-					logger.Info("reconcilePods", "Fail to delete Pod", pod.Name, "error", err)
-					r.Recorder.Eventf(instance, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), "Failed deleting pod %s/%s, %v", pod.Namespace, pod.Name, err)
-					return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
-				}
-				logger.Info("reconcilePods", "The worker Pod has already been deleted", pod.Name)
-			} else {
-				r.rayClusterScaleExpectation.ExpectScalePod(pod.Namespace, instance.Name, worker.GroupName, pod.Name, expectations.Delete)
-				deletedWorkers[pod.Name] = deleted
-				r.Recorder.Eventf(instance, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), "Deleted pod %s/%s", pod.Namespace, pod.Name)
+		deletedWorkers := make(map[string]struct{})
+		for _, name := range worker.ScaleStrategy.WorkersToDelete {
+			pod := activeByName[name]
+			if pod == nil {
+				// Already terminating, absent from this group, or a duplicate.
+				continue
+			}
+			delete(activeByName, name)
+			err := r.deleteWorkerPod(ctx, pod)
+			if err != nil && !errors.IsNotFound(err) {
+				r.Recorder.Eventf(instance, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), "Failed deleting pod %s/%s, %v", pod.Namespace, pod.Name, err)
+				return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
+			}
+			// A 404 also means this cached Pod must not contribute to surplus.
+			r.rayClusterScaleExpectation.ExpectScalePod(pod.Namespace, instance.Name, worker.GroupName, name, expectations.WorkerDelete)
+			deletedWorkers[name] = struct{}{}
+			if err == nil {
+				r.Recorder.Eventf(instance, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), "Deleted pod %s/%s", pod.Namespace, name)
 			}
 		}
-		worker.ScaleStrategy.WorkersToDelete = []string{}
 
-		runningPods := corev1.PodList{}
-		for _, pod := range workerPods.Items {
-			if _, ok := deletedWorkers[pod.Name]; !ok {
+		runningPods := corev1.PodList{} // counts Pods still running Ray work, including terminating ones
+		activePods := corev1.PodList{}  // non-terminating Pods that may be chosen for scale-down deletion
+		var oldestTerminating *corev1.Pod
+		for i, pod := range workerPods.Items {
+			if _, ok := deletedWorkers[pod.Name]; ok {
+				// DELETE was just issued for this Worker from WorkersToDelete. Keep
+				// counting it as running capacity until the informer observes
+				// it stopped or gone, so we never create a replacement in the same
+				// reconciliation while the old Worker may still be running. Exclude it
+				// from activePods so it is never chosen as a scale-down victim again.
 				runningPods.Items = append(runningPods.Items, pod)
+				continue
 			}
+			if pod.DeletionTimestamp != nil {
+				// A terminating Pod whose Ray container has stopped can satisfy its Delete
+				// expectation while the Pod object still exists. Exclude it from both
+				// counts; a terminating Pod whose Ray container is still Running remains in
+				// runningPods (preventing a replacement and double capacity) but must never
+				// be chosen as a scale-down victim in place of a healthy Pod.
+				if expectations.PodStoppedForDelete(&pod) {
+					continue
+				}
+				if oldestTerminating == nil || pod.DeletionTimestamp.Before(oldestTerminating.DeletionTimestamp) {
+					oldestTerminating = &workerPods.Items[i]
+				}
+				runningPods.Items = append(runningPods.Items, pod)
+				continue
+			}
+			runningPods.Items = append(runningPods.Items, pod)
+			activePods.Items = append(activePods.Items, pod)
+		}
+		// The autoscaler may already have cleared WorkersToDelete. Report a
+		// prolonged shortfall independently, without expiring the reserved slot.
+		if oldestTerminating != nil && len(activePods.Items) < numExpectedWorkerPods && time.Since(oldestTerminating.DeletionTimestamp.Time) > 5*time.Minute {
+			r.Recorder.Eventf(instance, corev1.EventTypeWarning, string(utils.WorkerTerminationDelayed),
+				"Worker group %s has %d active Pods, desired %d. Pod %s (UID %s) still occupies a slot more than five minutes after its deletion deadline",
+				worker.GroupName, len(activePods.Items), numExpectedWorkerPods, oldestTerminating.Name, oldestTerminating.UID)
 		}
 		// A replica can contain multiple hosts, so we need to calculate this based on the number of hosts per replica.
 		// If the user doesn't install the CRD with `NumOfHosts`, the zero value of `NumOfHosts`, which is 0, will be used.
@@ -878,6 +920,10 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			}
 			logger.Info("reconcilePods: found existing replica indices", "group", worker.GroupName, "indices", validReplicaIndices)
 		}
+		// Scale-down deletion candidates come from activePods (never terminating Pods);
+		// a terminating Pod with a still-running Ray container keeps diff <= 0 so it
+		// suppresses early replacement, but it does not add to the surplus.
+		surplusActivePods := len(activePods.Items) - numExpectedWorkerPods
 		if diff > 0 {
 			// pods need to be added
 			logger.Info("reconcilePods", "Number workers to add", diff, "Worker group", worker.GroupName)
@@ -904,13 +950,14 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 					}
 				}
 			}
-		} else if diff == 0 {
+		} else if surplusActivePods <= 0 {
 			logger.Info("reconcilePods", "all workers already exist for group", worker.GroupName)
 			continue
 		} else {
-			// diff < 0 indicates the need to delete some Pods to match the desired number of replicas. However,
-			// randomly deleting Pods is certainly not ideal. So, if autoscaling is enabled for the cluster, we
-			// will disable random Pod deletion, making Autoscaler the sole decision-maker for Pod deletions.
+			// There are more active (non-terminating) Pods than desired. Randomly deleting
+			// Pods is certainly not ideal. So, if autoscaling is enabled for the cluster,
+			// we disable random Pod deletion, making Autoscaler the sole decision-maker
+			// for Pod deletions.
 			enableInTreeAutoscaling := utils.IsAutoscalingEnabled(&instance.Spec)
 
 			// TODO (kevin85421): `enableRandomPodDelete` is a feature flag for KubeRay v0.6.0. If users want to use
@@ -926,20 +973,28 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 			// Case 2: If Autoscaler is enabled, we will respect the value of the feature flag. If the feature flag environment variable
 			// is not set, we will disable random Pod deletion by default.
 			if !enableInTreeAutoscaling || enableRandomPodDelete {
-				// diff < 0 means that we need to delete some Pods to meet the desired number of replicas.
-				randomlyRemovedWorkers := -diff
+				// Delete only active Pods beyond the desired count; terminating Pods are
+				// already going away and must not displace healthy victims.
+				ok, err := r.confirmActiveWorkers(ctx, instance, worker.GroupName, activePods.Items)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					continue
+				}
+				randomlyRemovedWorkers := surplusActivePods
 				logger.Info("reconcilePods", "Number workers to delete randomly", randomlyRemovedWorkers, "Worker group", worker.GroupName)
 				for i := range randomlyRemovedWorkers {
-					randomPodToDelete := runningPods.Items[i]
+					randomPodToDelete := activePods.Items[i]
 					logger.Info("Randomly deleting Pod", "progress", fmt.Sprintf("%d / %d", i+1, randomlyRemovedWorkers), "with name", randomPodToDelete.Name)
-					if err := r.Delete(ctx, &randomPodToDelete); err != nil {
+					if err := r.deleteWorkerPod(ctx, &randomPodToDelete); err != nil {
 						if !errors.IsNotFound(err) {
 							r.Recorder.Eventf(instance, corev1.EventTypeWarning, string(utils.FailedToDeleteWorkerPod), "Failed deleting Pod %s/%s, %v", randomPodToDelete.Namespace, randomPodToDelete.Name, err)
 							return errstd.Join(utils.ErrFailedDeleteWorkerPod, err)
 						}
 						logger.Info("reconcilePods", "The worker Pod has already been deleted", randomPodToDelete.Name)
 					}
-					r.rayClusterScaleExpectation.ExpectScalePod(randomPodToDelete.Namespace, instance.Name, worker.GroupName, randomPodToDelete.Name, expectations.Delete)
+					r.rayClusterScaleExpectation.ExpectScalePod(randomPodToDelete.Namespace, instance.Name, worker.GroupName, randomPodToDelete.Name, expectations.WorkerDelete)
 					r.Recorder.Eventf(instance, corev1.EventTypeNormal, string(utils.DeletedWorkerPod), "Deleted Pod %s/%s", randomPodToDelete.Namespace, randomPodToDelete.Name)
 				}
 			} else {
@@ -950,12 +1005,54 @@ func (r *RayClusterReconciler) reconcilePods(ctx context.Context, instance *rayv
 	return nil
 }
 
+// A DELETE can succeed even if its response is lost. Before choosing another
+// victim, confirm the entire active set used to compute surplus against the
+// API server. This also covers a restart that discarded in-memory expectations.
+// A mismatch must defer scaling until the informer catches up.
+func (r *RayClusterReconciler) confirmActiveWorkers(ctx context.Context, instance *rayv1.RayCluster, group string, pods []corev1.Pod) (bool, error) {
+	if r.apiReader == nil {
+		return false, fmt.Errorf("cannot verify active workers for group %s without an API reader", group)
+	}
+	var live corev1.PodList
+	if err := r.apiReader.List(ctx, &live, common.RayClusterGroupPodsAssociationOptions(instance, group).ToListOptions()...); err != nil {
+		return false, err
+	}
+	active := func(pods []corev1.Pod) map[string]types.UID {
+		result := make(map[string]types.UID, len(pods))
+		for _, pod := range pods {
+			if pod.DeletionTimestamp == nil {
+				result[pod.Name] = pod.UID
+			}
+		}
+		return result
+	}
+	if !maps.Equal(active(pods), active(live.Items)) {
+		ctrl.LoggerFrom(ctx).Info("Deferring random scale-down until cached active workers match the API server", "group", group)
+		return false, nil
+	}
+	return true, nil
+}
+
+func (r *RayClusterReconciler) deleteWorkerPod(ctx context.Context, pod *corev1.Pod) error {
+	return r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
+}
+
 // deletePods is a helper function to handle the deletion of a list of Pods, setting scale expectations
 // and recording events.
 func (r *RayClusterReconciler) deletePods(ctx context.Context, instance *rayv1.RayCluster, podsToDelete []corev1.Pod, groupName string, reason string) error {
+	logger := ctrl.LoggerFrom(ctx)
 	for i := range podsToDelete {
 		pod := podsToDelete[i]
-		if err := r.Delete(ctx, &pod); err != nil {
+		if pod.DeletionTimestamp != nil {
+			// DELETE is already in flight (e.g. a terminating-running group member
+			// kept in replicaMap). Do not send DELETE again; keep the Delete
+			// expectation so the group stays gated until this Pod stops or
+			// disappears.
+			logger.Info("deletePods", "Pod", pod.Name, "msg", "already terminating; skipping DELETE and keeping Delete expectation")
+			r.rayClusterScaleExpectation.ExpectScalePod(pod.Namespace, instance.Name, groupName, pod.Name, expectations.Delete)
+			continue
+		}
+		if err := r.deleteWorkerPod(ctx, &pod); err != nil {
 			if errors.IsNotFound(err) {
 				continue
 			}
@@ -971,6 +1068,20 @@ func (r *RayClusterReconciler) deletePods(ctx context.Context, instance *rayv1.R
 	return nil
 }
 
+func shouldDeleteReplicaGroup(pods []corev1.Pod, numHosts int32) (bool, string) {
+	if len(pods) < int(numHosts) {
+		return true, "cleanup of incomplete multi-host group"
+	}
+	for _, pod := range pods {
+		if pod.DeletionTimestamp == nil {
+			if remove, reason := shouldDeletePod(pod, rayv1.WorkerNode); remove {
+				return true, reason
+			}
+		}
+	}
+	return false, ""
+}
+
 // reconcileMultiHostWorkerGroup handles reconciliation and Pod deletion for worker groups with NumOfHosts > 1 when
 // the RayMultihostIndexing feature is enabled. This function is responsible for:
 // 1. Deleting incomplete or unhealthy multi-host groups atomically.
@@ -982,44 +1093,36 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 	// 1. Group existing pods by ray.io/worker-group-replica-index.
 	replicaMap := make(map[string][]corev1.Pod)
 	for _, pod := range workerPods {
+		// Terminating Pods whose Ray container has stopped no longer contribute to the
+		// running replica groups; if a group is missing a host, the incomplete-group
+		// cleanup below removes the rest atomically. Terminating Pods whose Ray
+		// container is still Running stay in the group until they stop.
+		if pod.DeletionTimestamp != nil && expectations.PodStoppedForDelete(&pod) {
+			continue
+		}
 		if replicaName, ok := pod.Labels[utils.RayWorkerReplicaNameKey]; ok {
 			replicaMap[replicaName] = append(replicaMap[replicaName], pod)
 		}
 	}
 
-	// 2. Clean up incomplete replica groups with deleted Pods caused by external deletion.
-	for replicaName, podList := range replicaMap {
-		if len(podList) < int(worker.NumOfHosts) {
-			logger.Info("Found incomplete multi-host replica group, deleting all remaining pods to maintain atomicity.", "group", worker.GroupName, "replica", replicaName, "found", len(podList), "expected", worker.NumOfHosts)
-			if err := r.deletePods(ctx, instance, podList, worker.GroupName, "cleanup of incomplete multi-host group"); err != nil {
-				return err
-			}
-			// Requeue to avoid creating new Pods on this reconciliation.
-			return fmt.Errorf("cleaned up incomplete replica group %s, requeueing", replicaName)
-		}
-	}
-
-	// 3. Delete unhealthy replica groups.
-	deletedPods := make(map[string]struct{})
-	for _, pod := range workerPods {
-		if _, alreadyDeleted := deletedPods[pod.Name]; alreadyDeleted {
+	// 2. A pending Delete expectation gates the entire worker group. Clean up
+	// every incomplete or unhealthy replica before waiting for any one of them.
+	deletedGroups := 0
+	for replicaName, pods := range replicaMap {
+		remove, reason := shouldDeleteReplicaGroup(pods, worker.NumOfHosts)
+		if !remove {
 			continue
 		}
-		if shouldDelete, reason := shouldDeletePod(pod, rayv1.WorkerNode); shouldDelete {
-			replicaName := pod.Labels[utils.RayWorkerReplicaNameKey]
-			podsToDelete, ok := replicaMap[replicaName]
-			if !ok {
-				continue
-			}
-			logger.Info("Deleting unhealthy replica group.", "group", worker.GroupName, "replica", replicaName, "reason", reason)
-			if err := r.deletePods(ctx, instance, podsToDelete, worker.GroupName, reason); err != nil {
-				return err
-			}
-			// All Pods in the group have been deleted.
-			for _, p := range podsToDelete {
-				deletedPods[p.Name] = struct{}{}
-			}
+		logger.Info("Deleting replica group.", "group", worker.GroupName, "replica", replicaName, "reason", reason)
+		if err := r.deletePods(ctx, instance, pods, worker.GroupName, reason); err != nil {
+			return err
 		}
+		deletedGroups++
+	}
+
+	// 3. Never create replacements while deleted hosts may still be running.
+	if deletedGroups > 0 {
+		return fmt.Errorf("deleted %d replica groups, requeueing", deletedGroups)
 	}
 
 	// 4. Handle explicit deletions from the autoscaler.
@@ -1055,20 +1158,24 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 
 	// 5. Calculate Pod diff for scaling up or down by NumOfHosts.
 
-	validReplicaGroups := make(map[string]struct{})
+	// replicaMap counts replicas still running (a terminating Pod whose
+	// Ray container is still Running keeps its replica complete, preventing early
+	// replacement). deletableReplicaGroups excludes any replica with a terminating
+	// Pod: such a replica is already going away and must not be selected as a
+	// scale-down victim ahead of a healthy replica.
+	deletableReplicaGroups := make(map[string]struct{})
 	for replicaName, podList := range replicaMap {
-		isHealthyAndComplete := true
+		hasTerminatingPod := false
 		for _, pod := range podList {
-			if _, isDeleted := deletedPods[pod.Name]; isDeleted {
-				isHealthyAndComplete = false
-				break
+			if pod.DeletionTimestamp != nil {
+				hasTerminatingPod = true
 			}
 		}
-		if isHealthyAndComplete {
-			validReplicaGroups[replicaName] = struct{}{}
+		if !hasTerminatingPod {
+			deletableReplicaGroups[replicaName] = struct{}{}
 		}
 	}
-	numRunningReplicas := len(validReplicaGroups)
+	numRunningReplicas := len(replicaMap)
 	numExpectedWorkerPods := int(utils.GetWorkerGroupDesiredReplicas(*worker))
 
 	// Ensure that if numExpectedWorkerPods is not a multiple of NumOfHosts, we log an error.
@@ -1081,7 +1188,7 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 
 	// Track full replica groups to determine next replica index to assign to.
 	validReplicaIndices := make(map[int]bool)
-	for replicaName := range validReplicaGroups {
+	for replicaName := range replicaMap {
 		if len(replicaMap[replicaName]) > 0 {
 			pod := replicaMap[replicaName][0]
 			if indexStr, ok := pod.Labels[utils.RayWorkerReplicaIndexKey]; ok {
@@ -1108,8 +1215,10 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 				}
 			}
 		}
-	} else if replicasToCreate < 0 {
-		// Scale down NumOfHost workers per replica.
+	} else if len(deletableReplicaGroups) > numExpectedReplicas {
+		// Scale down NumOfHost workers per replica. Only replicas without terminating
+		// Pods are eligible victims, and the surplus is computed from those replicas
+		// so a terminating-running replica cannot cause a healthy replica to be deleted.
 		enableInTreeAutoscaling := utils.IsAutoscalingEnabled(&instance.Spec)
 		enableRandomPodDelete := false
 		if enableInTreeAutoscaling {
@@ -1118,11 +1227,15 @@ func (r *RayClusterReconciler) reconcileMultiHostWorkerGroup(ctx context.Context
 			}
 		}
 		if !enableInTreeAutoscaling || enableRandomPodDelete {
-			replicasToRemove := -replicasToCreate
+			ok, err := r.confirmActiveWorkers(ctx, instance, worker.GroupName, workerPods)
+			if err != nil || !ok {
+				return err
+			}
+			replicasToRemove := len(deletableReplicaGroups) - numExpectedReplicas
 			logger.Info("Scaling down multi-host group by randomly deleting replica groups", "group", worker.GroupName, "groupsToRemove", replicasToRemove)
 			replicasDeleted := 0
-			// Iterate over validReplicaGroups which contains the IDs of replica groups with NumOfHosts running Pods.
-			for replicaID := range validReplicaGroups {
+			// Iterate over deletableReplicaGroups (healthy complete replica groups).
+			for replicaID := range deletableReplicaGroups {
 				if replicasDeleted >= replicasToRemove {
 					break
 				}

@@ -10,6 +10,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/ray-project/kuberay/ray-operator/controllers/ray/utils"
 )
 
 const HeadGroup = ""
@@ -22,6 +24,9 @@ const (
 	Create ScaleAction = "create"
 	// Delete action
 	Delete ScaleAction = "delete"
+	// WorkerDelete waits for the informer to see the deletion. Single-host
+	// reconciliation accounts for any remaining capacity in its Pod list.
+	WorkerDelete ScaleAction = "worker-delete"
 )
 
 const (
@@ -82,12 +87,50 @@ func (r *rayClusterScaleExpectationImpl) isPodScaled(ctx context.Context, rp *ra
 		//   before the second reconciliation. This would lead to never satisfying the expected condition.
 		//   Avoid this by setting a timeout.
 		return rp.recordTimestamp.Add(ExpectationsTimeout).Before(time.Now())
-	case Delete:
+	case Delete, WorkerDelete:
 		if err := r.Get(ctx, types.NamespacedName{Name: rp.name, Namespace: rp.namespace}, pod); err != nil {
 			return errors.IsNotFound(err)
 		}
+		// A stale active Pod could cause a second scale-down. Never release
+		// an unobserved DELETE based on elapsed time.
+		return pod.DeletionTimestamp != nil && (rp.action == WorkerDelete || PodStoppedForDelete(pod))
 	}
 	return false
+}
+
+// PodStoppedForDelete determines when a terminating Pod can release its slot.
+// After scheduling, missing, empty or Waiting status may be stale if kubelet
+// stopped reporting during startup. Keep the slot until termination is observed
+// or the Pod disappears. A reported Running state overrides terminal phase.
+func PodStoppedForDelete(pod *corev1.Pod) bool {
+	if pod.Spec.NodeName == "" {
+		return true
+	}
+	if len(pod.Spec.Containers) > utils.RayContainerIndex {
+		if status, found := findRayContainerStatus(pod); found {
+			if status.State.Running != nil {
+				return false
+			}
+			if status.State.Terminated != nil {
+				return true
+			}
+		}
+	}
+	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+}
+
+// findRayContainerStatus returns the Pod's Ray container (always the first
+// container in the pod template) status and whether it has been reported in the
+// Pod status. Callers must distinguish a missing status from a reported
+// non-Running state.
+func findRayContainerStatus(pod *corev1.Pod) (corev1.ContainerStatus, bool) {
+	rayContainerName := pod.Spec.Containers[utils.RayContainerIndex].Name
+	for _, containerStatus := range pod.Status.ContainerStatuses {
+		if containerStatus.Name == rayContainerName {
+			return containerStatus, true
+		}
+	}
+	return corev1.ContainerStatus{}, false
 }
 
 func (r *rayClusterScaleExpectationImpl) IsSatisfied(ctx context.Context, namespace, rayClusterName, group string) (isSatisfied bool) {
